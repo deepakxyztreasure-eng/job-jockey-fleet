@@ -271,7 +271,11 @@ export default function EmergencySOSBanner() {
           size="sm"
           variant="secondary"
           className="bg-white text-red-700 hover:bg-red-50 text-xs font-bold gap-1 shadow-sm h-8"
-          onClick={() => navigate("/dispatch")}
+          onClick={() =>
+            navigate(
+              `/dispatch?sos_lat=${activeAlert.latitude}&sos_lng=${activeAlert.longitude}&driver_id=${activeAlert.driver_id}`
+            )
+          }
         >
           <MapPin className="h-3.5 w-3.5" /> Locate on Live Map
         </Button>

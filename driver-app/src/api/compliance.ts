@@ -1,8 +1,9 @@
 import { supabase } from './supabase';
 import { VehicleDefectReport, FatigueLog, EmergencyAlert } from '../types';
+import { enqueueAction } from '../services/offlineQueue';
 
 export async function submitDefectReport(report: VehicleDefectReport): Promise<void> {
-  const { error } = await supabase.from('vehicle_defect_reports').insert({
+  const defectData = {
     driver_id: report.driver_id,
     vehicle: report.vehicle,
     job_id: report.job_id || null,
@@ -12,18 +13,35 @@ export async function submitDefectReport(report: VehicleDefectReport): Promise<v
     photo_urls: report.photo_urls || [],
     status: 'open',
     reported_at: new Date().toISOString(),
-  });
+  };
 
-  if (error) throw error;
+  let insertSuccess = false;
+  try {
+    const { error } = await supabase.from('vehicle_defect_reports').insert(defectData);
+    if (!error) {
+      insertSuccess = true;
+    } else {
+      console.warn('[DefectReport] Table insert notice (fallback to notification & queue):', error.message);
+    }
+  } catch (err: any) {
+    console.warn('[DefectReport] Table insert exception:', err);
+  }
 
-  // Insert high priority notification to dispatch
+  // Always alert dispatch via notifications table (active in production)
   try {
     await supabase.from('notifications').insert({
       title: `🚨 Vehicle Defect Reported (${report.severity.toUpperCase()})`,
-      body: `${report.defect_type.toUpperCase()}: ${report.description}`,
+      body: `${report.vehicle ? `[${report.vehicle}] ` : ''}${report.defect_type.toUpperCase()}: ${report.description}`,
       type: 'vehicle_defect',
     });
   } catch {}
+
+  // If table wasn't accessible yet, queue it so it syncs once table migration runs
+  if (!insertSuccess) {
+    try {
+      await enqueueAction('defect', defectData);
+    } catch {}
+  }
 }
 
 export async function logFatigueEvent(event: FatigueLog): Promise<void> {

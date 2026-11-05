@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/contexts/AuthContext";
 import { supabase } from "@/integrations/supabase/client";
 import { useGoogleMaps } from "@/hooks/useGoogleMaps";
@@ -267,21 +267,46 @@ async function fetchLiveTravelingRoute(
   return null;
 }
 
+function createSosMarkerSvg(): string {
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+      <circle cx="24" cy="24" r="22" fill="#ef4444" opacity="0.35"/>
+      <circle cx="24" cy="24" r="16" fill="#dc2626" stroke="#ffffff" stroke-width="2.5" />
+      <path d="M24 14v12M24 30h.01" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+    </svg>
+  `.trim();
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
 async function geocodeAddressCoordinates(address: string): Promise<{ lat: number; lng: number } | null> {
   if (!address) return null;
-  try {
-    const geoUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${GOOGLE_MAPS_API_KEY}`;
-    const res = await fetch(geoUrl);
-    const data = await res.json();
-    if (data.status === "OK" && data.results?.[0]?.geometry?.location) {
-      return { lat: data.results[0].geometry.location.lat, lng: data.results[0].geometry.location.lng };
+  const gmaps = (window as any).google?.maps;
+  if (gmaps?.Geocoder) {
+    try {
+      const geocoder = new gmaps.Geocoder();
+      return await new Promise<{ lat: number; lng: number } | null>((resolve) => {
+        geocoder.geocode({ address }, (results: any, status: any) => {
+          if (status === "OK" && results?.[0]?.geometry?.location) {
+            const loc = results[0].geometry.location;
+            resolve({
+              lat: typeof loc.lat === "function" ? loc.lat() : loc.lat,
+              lng: typeof loc.lng === "function" ? loc.lng() : loc.lng,
+            });
+          } else {
+            resolve(null);
+          }
+        });
+      });
+    } catch {
+      return null;
     }
-  } catch {}
+  }
   return null;
 }
 
 export default function LiveDispatch() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { role, user } = useAuth();
   const { isLoaded: isMapsLoaded, loadError: mapsError } = useGoogleMaps();
 
@@ -294,6 +319,7 @@ export default function LiveDispatch() {
   const [etas, setEtas] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
+  const [mobileTab, setMobileTab] = useState<"list" | "map">("map");
 
   // Modals & Drawers
   const [selectedDriver, setSelectedDriver] = useState<Driver | null>(null);
@@ -353,6 +379,7 @@ export default function LiveDispatch() {
   const routeCacheRef = useRef<Map<string, { result: LiveRouteResult; timestamp: number }>>(new Map());
   const directionsServiceRef = useRef<any>(null);
   const chatChannelRef = useRef<any>(null);
+  const emergencyMarkersRef = useRef<Map<string, any>>(new Map());
 
   // 1. Initial Data Fetch
   const loadInitialData = useCallback(async () => {
@@ -476,8 +503,18 @@ export default function LiveDispatch() {
       )
       .subscribe();
 
+    // Direct Realtime Broadcast listener for instant SOS alerts even if DB insert lags
+    const sosBroadcast = supabase
+      .channel("dispatch-emergency-broadcast")
+      .on("broadcast", { event: "emergency_sos" }, () => {
+        toast.error("🚨 EMERGENCY SOS ALERT: Driver pressed SOS!", { duration: 10000 });
+        loadInitialData();
+      })
+      .subscribe();
+
     return () => {
       supabase.removeChannel(channel);
+      supabase.removeChannel(sosBroadcast);
     };
   }, [loadInitialData]);
 
@@ -505,7 +542,37 @@ export default function LiveDispatch() {
     });
 
     mapInstanceRef.current = map;
-  }, [isMapsLoaded]);
+  }, [isMapsLoaded, mobileTab]);
+
+  // Trigger Google Maps resize recalculation when switching between list and map tabs
+  useEffect(() => {
+    if (mobileTab === "map" && mapInstanceRef.current && (window as any).google?.maps) {
+      setTimeout(() => {
+        (window as any).google.maps.event.trigger(mapInstanceRef.current, "resize");
+      }, 150);
+    }
+  }, [mobileTab]);
+
+  // Direct query param deep-link handling for Emergency SOS (?sos_lat=...&sos_lng=...&driver_id=...)
+  useEffect(() => {
+    const sosLat = searchParams.get("sos_lat");
+    const sosLng = searchParams.get("sos_lng");
+    const driverId = searchParams.get("driver_id");
+
+    if (sosLat && sosLng && mapInstanceRef.current) {
+      const lat = parseFloat(sosLat);
+      const lng = parseFloat(sosLng);
+      if (!isNaN(lat) && !isNaN(lng)) {
+        mapInstanceRef.current.panTo({ lat, lng });
+        mapInstanceRef.current.setZoom(16);
+        setMobileTab("map");
+        if (driverId) {
+          const d = drivers.find((drv) => drv.id === driverId);
+          if (d) setSelectedDriver(d);
+        }
+      }
+    }
+  }, [searchParams, isMapsLoaded, drivers]);
 
   // 3. Update Markers & Polylines when Locations or Active Jobs Change (Ola/Uber/Zomato style)
   useEffect(() => {
@@ -711,6 +778,66 @@ export default function LiveDispatch() {
       }
     });
 
+    // 3. Dedicated Emergency SOS Markers (from emergency_alerts table)
+    const activeSosList = emergencies.filter(
+      (e) => e.status === "active" && typeof e.latitude === "number" && typeof e.longitude === "number"
+    );
+    const activeSosIds = new Set(activeSosList.map((e) => e.id));
+
+    // Remove cleared SOS markers
+    emergencyMarkersRef.current.forEach((marker, id) => {
+      if (!activeSosIds.has(id)) {
+        marker.setMap(null);
+        emergencyMarkersRef.current.delete(id);
+      }
+    });
+
+    // Create / Update active SOS markers
+    activeSosList.forEach((emg) => {
+      const sosPos = { lat: emg.latitude, lng: emg.longitude };
+      bounds.extend(sosPos);
+      hasCoords = true;
+
+      const driver = drivers.find((d) => d.id === emg.driver_id);
+      const driverName = driver?.full_name || "Driver (SOS)";
+
+      let sosMarker = emergencyMarkersRef.current.get(emg.id);
+      if (!sosMarker) {
+        sosMarker = new gmaps.Marker({
+          position: sosPos,
+          map: map,
+          title: `🚨 EMERGENCY SOS: ${driverName}`,
+          icon: {
+            url: createSosMarkerSvg(),
+            scaledSize: new gmaps.Size(48, 48),
+            anchor: new gmaps.Point(24, 24),
+          },
+          zIndex: 9999,
+          animation: gmaps.Animation ? gmaps.Animation.BOUNCE : undefined,
+        });
+
+        const infoContent = `
+          <div style="padding: 8px; font-family: system-ui, -apple-system, sans-serif; color: #0f172a; min-width: 180px;">
+            <div style="background:#dc2626; color:white; padding:3px 8px; border-radius:4px; font-weight:bold; font-size:11px; display:inline-block; margin-bottom:6px;">
+              🚨 EMERGENCY SOS
+            </div>
+            <p style="font-weight:700; font-size:14px; margin:0 0 4px 0; color:#111827;">${driverName}</p>
+            <p style="font-size:12px; margin:0 0 4px 0; color:#475569;">GPS: ${emg.latitude.toFixed(5)}, ${emg.longitude.toFixed(5)}</p>
+            <p style="font-size:11px; margin:0; color:#64748b;">${new Date(emg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</p>
+          </div>
+        `;
+        const infoWindow = new gmaps.InfoWindow({ content: infoContent });
+        sosMarker.addListener("click", () => {
+          infoWindow.open(map, sosMarker);
+          if (driver) setSelectedDriver(driver);
+        });
+
+        emergencyMarkersRef.current.set(emg.id, sosMarker);
+      } else {
+        sosMarker.setPosition(sosPos);
+      }
+    });
+
     if (hasCoords && mapInstanceRef.current && !selectedDriver) {
       map.fitBounds(bounds, { top: 60, bottom: 60, left: 60, right: 60 });
       if (map.getZoom() > 14) map.setZoom(14);
@@ -720,6 +847,7 @@ export default function LiveDispatch() {
   // Center Map on Driver & Auto-Frame Entire Trip (Start Point -> Truck -> Destination)
   const focusDriver = (driver: Driver) => {
     setSelectedDriver(driver);
+    setMobileTab("map");
     const loc = locations[driver.id];
     if (loc && mapInstanceRef.current) {
       const gmaps = (window as any).google?.maps;
@@ -741,6 +869,16 @@ export default function LiveDispatch() {
       }
     } else {
       toast.info(`No active GPS fix yet for ${driver.full_name}`);
+    }
+  };
+
+  const focusSos = (emg: EmergencyAlert) => {
+    setMobileTab("map");
+    if (mapInstanceRef.current && emg.latitude && emg.longitude) {
+      mapInstanceRef.current.panTo({ lat: emg.latitude, lng: emg.longitude });
+      mapInstanceRef.current.setZoom(16);
+      const driver = drivers.find((d) => d.id === emg.driver_id);
+      if (driver) setSelectedDriver(driver);
     }
   };
 
@@ -914,7 +1052,7 @@ export default function LiveDispatch() {
   return (
     <div className="flex flex-col h-[calc(100vh-4rem)] -m-3 sm:-m-6 bg-slate-900 text-slate-100 overflow-hidden">
       {/* Top Status Bar */}
-      <div className="bg-slate-950 border-b border-slate-800 px-4 py-2.5 flex items-center justify-between z-10 shrink-0">
+      <div className="bg-slate-950 border-b border-slate-800 px-4 py-2.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-3 z-10 shrink-0">
         <div className="flex items-center gap-3">
           <div className="h-8 w-8 rounded-lg bg-orange-600 flex items-center justify-center font-bold text-white shadow-md">
             <Radio className="h-4 w-4 animate-pulse" />
@@ -930,6 +1068,26 @@ export default function LiveDispatch() {
               Live GPS tracking, auto ETAs, driver chat & POD verification
             </p>
           </div>
+        </div>
+
+        {/* Mobile View Switcher */}
+        <div className="flex md:hidden items-center bg-slate-900 p-0.5 rounded-lg border border-slate-800">
+          <Button
+            size="sm"
+            variant={mobileTab === "list" ? "default" : "ghost"}
+            className={`h-7 px-3 text-xs ${mobileTab === "list" ? "bg-orange-600 text-white font-bold" : "text-slate-400"}`}
+            onClick={() => setMobileTab("list")}
+          >
+            <Truck className="h-3.5 w-3.5 mr-1" /> Fleet ({drivers.length})
+          </Button>
+          <Button
+            size="sm"
+            variant={mobileTab === "map" ? "default" : "ghost"}
+            className={`h-7 px-3 text-xs ${mobileTab === "map" ? "bg-orange-600 text-white font-bold" : "text-slate-400"}`}
+            onClick={() => setMobileTab("map")}
+          >
+            <Navigation className="h-3.5 w-3.5 mr-1" /> Live Map
+          </Button>
         </div>
 
         <div className="flex items-center gap-2">
@@ -953,19 +1111,46 @@ export default function LiveDispatch() {
       </div>
 
       {/* Main Grid: Sidebar + Full Map */}
-      <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
+      <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden relative">
         {/* Left Operations Sidebar */}
-        <div className="w-full md:w-96 bg-slate-950 border-r border-slate-800 flex flex-col shrink-0 overflow-hidden">
+        <div className={`w-full md:w-96 bg-slate-950 border-r border-slate-800 flex flex-col shrink-0 overflow-hidden ${mobileTab === "map" ? "hidden md:flex" : "flex flex-1 md:flex-none"}`}>
           {/* Emergency SOS Banner (If any) */}
-          {emergencies.length > 0 && (
-            <div className="bg-red-950/80 border-b border-red-700/60 p-3 flex items-start gap-2.5 text-red-200 animate-pulse">
-              <ShieldAlert className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
-              <div className="flex-1 text-xs">
-                <p className="font-bold text-red-300">EMERGENCY SOS ACTIVE</p>
-                <p>
-                  Driver pressed SOS! Lat: {emergencies[0].latitude.toFixed(4)}, Lng: {emergencies[0].longitude.toFixed(4)}
+          {emergencies.filter((e) => e.status === "active").length > 0 && (
+            <div className="bg-red-950/80 border-b border-red-700/60 p-3 flex flex-col gap-2 text-red-200 animate-pulse">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-5 w-5 text-red-400 shrink-0" />
+                <p className="font-bold text-red-300 text-xs uppercase tracking-wide">
+                  EMERGENCY SOS ACTIVE ({emergencies.filter((e) => e.status === "active").length})
                 </p>
               </div>
+              {emergencies
+                .filter((e) => e.status === "active")
+                .map((emg) => {
+                  const driver = drivers.find((d) => d.id === emg.driver_id);
+                  return (
+                    <div
+                      key={emg.id}
+                      className="bg-red-900/50 border border-red-600/60 rounded p-2 text-xs flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="font-bold text-white truncate">
+                          {driver?.full_name || "Driver (SOS)"}
+                        </p>
+                        <p className="text-[11px] text-red-200">
+                          {emg.latitude.toFixed(4)}, {emg.longitude.toFixed(4)}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        className="h-7 px-2.5 text-[11px] shrink-0 bg-red-600 hover:bg-red-500 font-bold"
+                        onClick={() => focusSos(emg)}
+                      >
+                        <Navigation className="h-3 w-3 mr-1" /> View on Map
+                      </Button>
+                    </div>
+                  );
+                })}
             </div>
           )}
 
@@ -1156,7 +1341,7 @@ export default function LiveDispatch() {
         </div>
 
         {/* Right Main Map Container */}
-        <div className="flex-1 relative bg-slate-900 min-h-[400px]">
+        <div className={`flex-1 relative bg-slate-900 min-h-[400px] h-full ${mobileTab === "list" ? "hidden md:block" : "block"}`}>
           {mapsError ? (
             <div className="h-full flex items-center justify-center p-6 text-center text-slate-400">
               <div>
@@ -1175,7 +1360,7 @@ export default function LiveDispatch() {
               </div>
             </div>
           ) : (
-            <div ref={mapContainerRef} className="w-full h-full" />
+            <div ref={mapContainerRef} className="absolute inset-0 w-full h-full" />
           )}
 
           {/* Floating Map Legend */}

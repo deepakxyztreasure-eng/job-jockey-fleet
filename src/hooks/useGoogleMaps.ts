@@ -41,6 +41,11 @@ export function useGoogleMaps() {
 
     isScriptLoading = true;
 
+    (window as any).gm_authFailure = () => {
+      isScriptLoading = false;
+      setLoadError("Google Maps authentication failed. Please verify API key restrictions or billing.");
+    };
+
     const script = document.createElement("script");
     script.src = `https://maps.googleapis.com/maps/api/js?key=${apiKey}&libraries=places,geometry`;
     script.async = true;
