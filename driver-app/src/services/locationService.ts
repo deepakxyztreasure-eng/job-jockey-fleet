@@ -91,6 +91,7 @@ async function saveLocationFix(point: any, force = false) {
 }
 
 let foregroundSubscription: Location.LocationSubscription | null = null;
+let trackingStartupPromise: Promise<boolean> | null = null;
 
 export async function requestLocationPermissions(): Promise<boolean> {
   try {
@@ -102,6 +103,16 @@ export async function requestLocationPermissions(): Promise<boolean> {
 }
 
 export async function startAdaptiveTracking(driverId: string, jobId?: string | null): Promise<boolean> {
+  if (trackingStartupPromise) {
+    return trackingStartupPromise;
+  }
+  trackingStartupPromise = startAdaptiveTrackingInternal(driverId, jobId).finally(() => {
+    trackingStartupPromise = null;
+  });
+  return trackingStartupPromise;
+}
+
+async function startAdaptiveTrackingInternal(driverId: string, jobId?: string | null): Promise<boolean> {
   activeDriverId = driverId;
   activeJobId = jobId || null;
 

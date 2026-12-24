@@ -196,7 +196,7 @@ async function geocodeAddressRest(address: string): Promise<{ lat: number; lng: 
   } catch (err) {
     console.warn("Geocoding REST note:", err);
   }
-  return null;
+  return geocodeAddressCoordinates(address);
 }
 
 // Multi-Tier Live Route Fetcher: Routes API v2 -> Geocoding Fallback
@@ -930,12 +930,16 @@ export default function LiveDispatch() {
                 trailPolylineRef.current.set(driver.id, trailPoly);
               };
 
-              const existingPCoords = pickupCoordsRef.current.get(driver.id);
+              const pickupCacheKey = `${driver.id}_${job.id}`;
+              const existingPCoords = pickupCoordsRef.current.get(pickupCacheKey);
               if (existingPCoords) {
                 handlePickupPin(existingPCoords);
               } else {
                 geocodeAddressCoordinates(job.pickup_address).then((pCoords) => {
-                  if (pCoords) handlePickupPin(pCoords);
+                  if (pCoords) {
+                    pickupCoordsRef.current.set(pickupCacheKey, pCoords);
+                    handlePickupPin(pCoords);
+                  }
                 });
               }
             }
