@@ -13,8 +13,9 @@ let activeJobId: string | null = null;
 let lastFixSentMs = 0;
 
 // Adaptive interval threshold values
-const MOVING_INTERVAL_MS = 15000; // 15 seconds
-const MIN_FIX_GAP_MS = 8000; // Dedupe gap between fg/bg watchers
+const MOVING_INTERVAL_MS = 10000; // 10 seconds
+const HEARTBEAT_INTERVAL_MS = 15000; // 15 seconds foreground heartbeat on active job
+const MIN_FIX_GAP_MS = 6000; // Dedupe gap between fg/bg watchers
 
 async function resolveTrackingContext(): Promise<{ driverId: string | null; jobId: string | null }> {
   if (!activeDriverId) {
@@ -91,6 +92,7 @@ async function saveLocationFix(point: any, force = false) {
 }
 
 let foregroundSubscription: Location.LocationSubscription | null = null;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let trackingStartupPromise: Promise<boolean> | null = null;
 
 export async function requestLocationPermissions(): Promise<boolean> {
@@ -130,8 +132,8 @@ async function startAdaptiveTrackingInternal(driverId: string, jobId?: string | 
       return false;
     }
 
-    // Send immediate initial fix so driver live location X appears on map right away
-    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced })
+    // Send immediate initial high-accuracy fix so driver live location X appears on map right away
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
       .then((loc) => {
         if (loc && activeDriverId) {
           return saveLocationFix(buildLocationPoint(activeDriverId, activeJobId, loc), true);
@@ -156,11 +158,11 @@ async function startAdaptiveTrackingInternal(driverId: string, jobId?: string | 
         }
 
         await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
-          accuracy: Location.Accuracy.Balanced,
+          accuracy: Location.Accuracy.High,
           timeInterval: MOVING_INTERVAL_MS,
-          distanceInterval: 10, // meters
+          distanceInterval: 5, // meters
           deferredUpdatesInterval: MOVING_INTERVAL_MS,
-          deferredUpdatesDistance: 10,
+          deferredUpdatesDistance: 5,
           showsBackgroundLocationIndicator: true,
           foregroundService: {
             notificationTitle: 'Jodha Fleet Tracking',
@@ -179,18 +181,33 @@ async function startAdaptiveTrackingInternal(driverId: string, jobId?: string | 
       foregroundSubscription.remove();
       foregroundSubscription = null;
     }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
 
     foregroundSubscription = await Location.watchPositionAsync(
       {
-        accuracy: Location.Accuracy.Balanced,
+        accuracy: Location.Accuracy.High,
         timeInterval: MOVING_INTERVAL_MS,
-        distanceInterval: 10,
+        distanceInterval: 5,
       },
       async (loc) => {
         if (!activeDriverId) return;
         await saveLocationFix(buildLocationPoint(activeDriverId, activeJobId, loc));
       }
     );
+
+    // Foreground heartbeat while on an active job so live timestamp stays fresh even when stationary
+    heartbeatTimer = setInterval(async () => {
+      if (!activeDriverId || !activeJobId) return;
+      try {
+        const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+        if (loc && activeDriverId) {
+          await saveLocationFix(buildLocationPoint(activeDriverId, activeJobId, loc));
+        }
+      } catch {}
+    }, HEARTBEAT_INTERVAL_MS);
 
     console.log('[LocationService] Adaptive foreground tracking active for driver:', driverId);
     return true;
@@ -217,6 +234,10 @@ export async function stopTracking(): Promise<void> {
   if (foregroundSubscription) {
     foregroundSubscription.remove();
     foregroundSubscription = null;
+  }
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
   }
 
   try {

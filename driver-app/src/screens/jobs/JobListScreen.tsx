@@ -18,7 +18,7 @@ import { fetchDriverJobs, acceptJob, rejectJob, startJob } from '../../api/jobs'
 import { JobCard } from '../../components/JobCard';
 import { SOSButton } from '../../components/SOSButton';
 import { playAlertSound, triggerLocalNotification } from '../../services/notificationService';
-import { updateActiveTrackingJob } from '../../services/locationService';
+import { startAdaptiveTracking, updateActiveTrackingJob } from '../../services/locationService';
 import { supabase } from '../../api/supabase';
 
 interface JobListScreenProps {
@@ -187,7 +187,7 @@ export const JobListScreen: React.FC<JobListScreenProps> = ({
   const handleStart = async (job: Job) => {
     try {
       await startJob(job.id);
-      updateActiveTrackingJob(job.id);
+      startAdaptiveTracking(driverId, job.id);
       Alert.alert('Job Started', 'En route to pickup/site. Drive safely!');
       loadJobs();
       setActiveTab('current');

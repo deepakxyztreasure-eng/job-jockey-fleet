@@ -347,10 +347,12 @@ export default function LiveDispatch() {
   // State
   const [drivers, setDrivers] = useState<Driver[]>([]);
   const [locations, setLocations] = useState<Record<string, LocationFix>>({});
+  const [locationTrails, setLocationTrails] = useState<Record<string, Array<{ lat: number; lng: number }>>>({});
   const [activeJobs, setActiveJobs] = useState<Record<string, ActiveJob>>({});
   const [emergencies, setEmergencies] = useState<EmergencyAlert[]>([]);
   const [pendingSignoffs, setPendingSignoffs] = useState<ChecklistSignoff[]>([]);
   const [etas, setEtas] = useState<Record<string, string>>({});
+  const [routeWarnings, setRouteWarnings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [mobileTab, setMobileTab] = useState<"list" | "map">("map");
@@ -409,6 +411,7 @@ export default function LiveDispatch() {
   const polylineRef = useRef<Map<string, any>>(new Map());
   const pickupLegPolylineRef = useRef<Map<string, any>>(new Map());
   const trailPolylineRef = useRef<Map<string, any>>(new Map());
+  const breadcrumbPolylineRef = useRef<Map<string, any>>(new Map());
   const hasInitialFitRef = useRef<boolean>(false);
   const destCoordsRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
   const pickupCoordsRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
@@ -455,20 +458,29 @@ export default function LiveDispatch() {
         setActiveJobs(jobMap);
       }
 
-      // Latest Location for each driver
+      // Latest Location & GPS Breadcrumb Trail for each driver
       const { data: locData } = await supabase
         .from("driver_locations")
         .select("*")
-        .order("recorded_at", { ascending: false });
+        .order("recorded_at", { ascending: false })
+        .limit(200);
 
       if (locData) {
         const latestLocMap: Record<string, LocationFix> = {};
+        const trailMap: Record<string, Array<{ lat: number; lng: number }>> = {};
         locData.forEach((loc: LocationFix) => {
           if (!latestLocMap[loc.driver_id]) {
             latestLocMap[loc.driver_id] = loc;
           }
+          if (loc.latitude && loc.longitude) {
+            if (!trailMap[loc.driver_id]) trailMap[loc.driver_id] = [];
+            if (trailMap[loc.driver_id].length < 40) {
+              trailMap[loc.driver_id].unshift({ lat: loc.latitude, lng: loc.longitude });
+            }
+          }
         });
         setLocations(latestLocMap);
+        setLocationTrails(trailMap);
       }
 
       // Active SOS Alerts
@@ -511,6 +523,13 @@ export default function LiveDispatch() {
         (payload: any) => {
           const newLoc = payload.new as LocationFix;
           setLocations((prev) => ({ ...prev, [newLoc.driver_id]: newLoc }));
+          if (newLoc.latitude && newLoc.longitude) {
+            setLocationTrails((prev) => {
+              const existing = prev[newLoc.driver_id] || [];
+              const next = [...existing, { lat: newLoc.latitude, lng: newLoc.longitude }].slice(-40);
+              return { ...prev, [newLoc.driver_id]: next };
+            });
+          }
         }
       )
       .on(
@@ -558,12 +577,20 @@ export default function LiveDispatch() {
           .limit(200);
         if (locData) {
           const latestLocMap: Record<string, LocationFix> = {};
+          const trailMap: Record<string, Array<{ lat: number; lng: number }>> = {};
           locData.forEach((loc: LocationFix) => {
             if (!latestLocMap[loc.driver_id]) {
               latestLocMap[loc.driver_id] = loc;
             }
+            if (loc.latitude && loc.longitude) {
+              if (!trailMap[loc.driver_id]) trailMap[loc.driver_id] = [];
+              if (trailMap[loc.driver_id].length < 40) {
+                trailMap[loc.driver_id].unshift({ lat: loc.latitude, lng: loc.longitude });
+              }
+            }
           });
           setLocations((prev) => ({ ...prev, ...latestLocMap }));
+          setLocationTrails((prev) => ({ ...prev, ...trailMap }));
         }
       } catch {}
     }, 10000);
@@ -701,6 +728,29 @@ export default function LiveDispatch() {
             anchor: new gmaps.Point(23, 23),
           });
           marker.setLabel(driverLabel);
+        }
+
+        // 1b. Live GPS Breadcrumb Trail (Actual path traveled by the driver)
+        const trailPoints = locationTrails[driver.id] || [];
+        let crumbPoly = breadcrumbPolylineRef.current.get(driver.id);
+        if (trailPoints.length >= 2) {
+          if (!crumbPoly) {
+            crumbPoly = new gmaps.Polyline({
+              path: trailPoints,
+              geodesic: true,
+              strokeColor: "#10b981",
+              strokeOpacity: 0.85,
+              strokeWeight: 4,
+              map: map,
+            });
+            breadcrumbPolylineRef.current.set(driver.id, crumbPoly);
+          } else {
+            crumbPoly.setPath(trailPoints);
+            crumbPoly.setMap(map);
+          }
+        } else if (crumbPoly) {
+          crumbPoly.setMap(null);
+          breadcrumbPolylineRef.current.delete(driver.id);
         }
 
         // 2. Live Route Rendering: X (Live Location) -> A (Pickup) -> B (Delivery)
@@ -880,6 +930,19 @@ export default function LiveDispatch() {
                   });
 
             Promise.all([xaPromise, abPromise]).then(([xaRes, abRes]) => {
+              if (!xaRes && !abRes) {
+                setRouteWarnings((prev) => ({
+                  ...prev,
+                  [driver.id]: "Unable to geocode pickup/delivery address — showing live GPS only",
+                }));
+              } else {
+                setRouteWarnings((prev) => {
+                  if (!prev[driver.id]) return prev;
+                  const next = { ...prev };
+                  delete next[driver.id];
+                  return next;
+                });
+              }
               renderPrePickupRoutes(xaRes, abRes);
             });
           } else {
@@ -894,12 +957,29 @@ export default function LiveDispatch() {
             const cached = routeCacheRef.current.get(cacheKey);
 
             if (cached && Date.now() - cached.timestamp < 30000) {
+              setRouteWarnings((prev) => {
+                if (!prev[driver.id]) return prev;
+                const next = { ...prev };
+                delete next[driver.id];
+                return next;
+              });
               applyDeliveryLeg(cached.result);
             } else {
               fetchLiveTravelingRoute(pos, job.delivery_address).then((res) => {
                 if (res) {
                   routeCacheRef.current.set(cacheKey, { result: res, timestamp: Date.now() });
+                  setRouteWarnings((prev) => {
+                    if (!prev[driver.id]) return prev;
+                    const next = { ...prev };
+                    delete next[driver.id];
+                    return next;
+                  });
                   applyDeliveryLeg(res);
+                } else {
+                  setRouteWarnings((prev) => ({
+                    ...prev,
+                    [driver.id]: `Cannot route to "${job.delivery_address}" — showing live GPS only`,
+                  }));
                 }
               });
             }
@@ -1079,7 +1159,7 @@ export default function LiveDispatch() {
       map.fitBounds(bounds, { top: 60, bottom: 60, left: 60, right: 60 });
       if (map.getZoom() > 14) map.setZoom(14);
     }
-  }, [drivers, locations, activeJobs, emergencies, isMapsLoaded, selectedDriver]);
+  }, [drivers, locations, locationTrails, activeJobs, emergencies, isMapsLoaded, selectedDriver]);
 
   // Center Map on Driver & Auto-Frame Entire Trip (Start Point -> Truck -> Destination)
   const focusDriver = (driver: Driver) => {
@@ -1513,6 +1593,12 @@ export default function LiveDispatch() {
                               ETA: {eta}
                             </p>
                           )}
+                          {routeWarnings[driver.id] && (
+                            <p className="text-[10px] text-amber-400 flex items-center gap-1">
+                              <AlertTriangle className="h-3 w-3 text-amber-400 shrink-0" />
+                              {routeWarnings[driver.id]}
+                            </p>
+                          )}
                         </div>
                       )}
 
@@ -1676,6 +1762,12 @@ export default function LiveDispatch() {
                       </Badge>
                     )}
                   </div>
+                  {routeWarnings[selectedDriver.id] && (
+                    <div className="text-[11px] text-amber-300 bg-amber-950/60 border border-amber-700/50 rounded-md px-2.5 py-1.5 flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                      <span>{routeWarnings[selectedDriver.id]}</span>
+                    </div>
+                  )}
 
                   {/* Visual Route Line: A -> Truck -> B */}
                   <div className="bg-slate-900/90 rounded-xl p-3 border border-slate-800/80 space-y-2">
