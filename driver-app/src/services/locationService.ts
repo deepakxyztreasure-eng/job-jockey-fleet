@@ -11,6 +11,7 @@ const STORAGE_JOB_KEY = '@jodha_tracking_job_id';
 let activeDriverId: string | null = null;
 let activeJobId: string | null = null;
 let lastFixSentMs = 0;
+let latestCompassHeading: number | null = null;
 
 // Adaptive interval threshold values
 const MOVING_INTERVAL_MS = 10000; // 10 seconds
@@ -33,11 +34,13 @@ async function resolveTrackingContext(): Promise<{ driverId: string | null; jobI
 
 function buildLocationPoint(driverId: string, jobId: string | null, loc: Location.LocationObject) {
   const speedKmh = loc.coords.speed ? Math.max(0, loc.coords.speed * 3.6) : 0;
+  const gpsHeading =
+    loc.coords.heading != null && loc.coords.heading >= 0 ? loc.coords.heading : null;
   return {
     driver_id: driverId,
     latitude: loc.coords.latitude,
     longitude: loc.coords.longitude,
-    heading: loc.coords.heading || null,
+    heading: gpsHeading ?? latestCompassHeading,
     speed: speedKmh,
     accuracy: loc.coords.accuracy || null,
     is_moving: speedKmh > 10,
@@ -92,6 +95,7 @@ async function saveLocationFix(point: any, force = false) {
 }
 
 let foregroundSubscription: Location.LocationSubscription | null = null;
+let headingSubscription: Location.LocationSubscription | null = null;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let trackingStartupPromise: Promise<boolean> | null = null;
 
@@ -176,6 +180,22 @@ async function startAdaptiveTrackingInternal(driverId: string, jobId?: string | 
       }
     }
 
+    // Watch device compass heading for accurate rotation at low/zero speed
+    if (headingSubscription) {
+      headingSubscription.remove();
+      headingSubscription = null;
+    }
+    Location.watchHeadingAsync((headingObj) => {
+      const h = headingObj.trueHeading >= 0 ? headingObj.trueHeading : headingObj.magHeading;
+      if (typeof h === 'number' && !isNaN(h)) {
+        latestCompassHeading = Math.round(h);
+      }
+    })
+      .then((sub) => {
+        headingSubscription = sub;
+      })
+      .catch(() => {});
+
     // Always run foreground watcher while app is open for smooth live movement
     if (foregroundSubscription) {
       foregroundSubscription.remove();
@@ -235,6 +255,11 @@ export async function stopTracking(): Promise<void> {
     foregroundSubscription.remove();
     foregroundSubscription = null;
   }
+  if (headingSubscription) {
+    headingSubscription.remove();
+    headingSubscription = null;
+  }
+  latestCompassHeading = null;
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;

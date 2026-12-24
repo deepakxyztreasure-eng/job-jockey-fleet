@@ -412,6 +412,9 @@ export default function LiveDispatch() {
   const pickupLegPolylineRef = useRef<Map<string, any>>(new Map());
   const trailPolylineRef = useRef<Map<string, any>>(new Map());
   const breadcrumbPolylineRef = useRef<Map<string, any>>(new Map());
+  const prevPosRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
+  const lastHeadingRef = useRef<Map<string, number>>(new Map());
+  const markerAnimRef = useRef<Map<string, number>>(new Map());
   const hasInitialFitRef = useRef<boolean>(false);
   const destCoordsRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
   const pickupCoordsRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
@@ -689,8 +692,34 @@ export default function LiveDispatch() {
         else if (job && job.status === "in_progress") fillColor = "#16a34a";
         else if (job) fillColor = "#f59e0b";
 
+        // Calculate heading: prefer sensor/GPS heading, else compute bearing from previous position
+        const prevPos = prevPosRef.current.get(driver.id);
+        let heading = lastHeadingRef.current.get(driver.id) || 0;
+        if (loc.heading != null && loc.heading >= 0) {
+          heading = loc.heading;
+        } else if (prevPos) {
+          const dLat = pos.lat - prevPos.lat;
+          const dLng = pos.lng - prevPos.lng;
+          if (Math.hypot(dLat, dLng) > 0.00002) {
+            const lat1 = (prevPos.lat * Math.PI) / 180;
+            const lat2 = (pos.lat * Math.PI) / 180;
+            const dl = ((pos.lng - prevPos.lng) * Math.PI) / 180;
+            const y = Math.sin(dl) * Math.cos(lat2);
+            const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dl);
+            heading = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+          }
+        }
+        prevPosRef.current.set(driver.id, pos);
+        lastHeadingRef.current.set(driver.id, heading);
+
         const markerTitle = `${driver.full_name} (${driver.vehicle || "Truck"})`;
-        const truckIconUrl = createTruckSvg(fillColor, loc.heading || 0, hasEmergency);
+        const truckIconUrl = createTruckSvg(fillColor, heading, hasEmergency);
+        const truckIconConfig = {
+          url: truckIconUrl,
+          scaledSize: new gmaps.Size(52, 52),
+          anchor: new gmaps.Point(26, 26),
+          labelOrigin: new gmaps.Point(26, 58),
+        };
 
         const driverLabel = {
           text: `${driver.full_name.split(" ")[0]}${loc.speed != null ? ` • ${Math.round(loc.speed)}km/h` : ""}`,
@@ -700,19 +729,16 @@ export default function LiveDispatch() {
           className: "bg-slate-900/95 text-white font-bold px-2 py-0.5 rounded shadow border border-slate-700 text-[10px]",
         };
 
-        // 1. Heavy Tipper Truck Marker with Dynamic Heading Rotation
+        // 1. Heavy Tipper Truck Marker with Dynamic Heading Rotation & Smooth Gliding
         let marker = markersRef.current.get(driver.id);
         if (!marker) {
           marker = new gmaps.Marker({
             position: pos,
             map: map,
             title: markerTitle,
-            icon: {
-              url: truckIconUrl,
-              scaledSize: new gmaps.Size(46, 46),
-              anchor: new gmaps.Point(23, 23),
-            },
+            icon: truckIconConfig,
             label: driverLabel,
+            zIndex: 50,
           });
 
           marker.addListener("click", () => {
@@ -721,13 +747,38 @@ export default function LiveDispatch() {
 
           markersRef.current.set(driver.id, marker);
         } else {
-          marker.setPosition(pos);
-          marker.setIcon({
-            url: truckIconUrl,
-            scaledSize: new gmaps.Size(46, 46),
-            anchor: new gmaps.Point(23, 23),
-          });
+          marker.setIcon(truckIconConfig);
           marker.setLabel(driverLabel);
+
+          // Smoothly animate marker position over 800ms
+          const currentLatLng = marker.getPosition();
+          if (currentLatLng) {
+            const startLat = currentLatLng.lat();
+            const startLng = currentLatLng.lng();
+            if (Math.abs(startLat - pos.lat) > 0.000005 || Math.abs(startLng - pos.lng) > 0.000005) {
+              const prevAnim = markerAnimRef.current.get(driver.id);
+              if (prevAnim) cancelAnimationFrame(prevAnim);
+
+              const startTime = performance.now();
+              const duration = 800;
+              const step = (now: number) => {
+                const t = Math.min(1, (now - startTime) / duration);
+                const ease = 1 - Math.pow(1 - t, 3);
+                marker.setPosition({
+                  lat: startLat + (pos.lat - startLat) * ease,
+                  lng: startLng + (pos.lng - startLng) * ease,
+                });
+                if (t < 1) {
+                  markerAnimRef.current.set(driver.id, requestAnimationFrame(step));
+                } else {
+                  markerAnimRef.current.delete(driver.id);
+                }
+              };
+              markerAnimRef.current.set(driver.id, requestAnimationFrame(step));
+            }
+          } else {
+            marker.setPosition(pos);
+          }
         }
 
         // 1b. Live GPS Breadcrumb Trail (Actual path traveled by the driver)
