@@ -117,10 +117,8 @@ export const RootNavigator: React.FC = () => {
           (!status.morningRequiresSignoff || status.morningSignoffStatus === 'approved');
         setMorningCleared(cleared);
 
-        // Start background GPS tracking if cleared
-        if (cleared) {
-          startAdaptiveTracking(data.id);
-        }
+        // Start live GPS tracking as soon as driver is authenticated so dispatch sees live location X
+        startAdaptiveTracking(data.id);
 
         // Ensure driver record has user_id linked
         if (!data.user_id) {

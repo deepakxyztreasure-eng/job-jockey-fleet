@@ -165,21 +165,55 @@ const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "AIzaSyC
 
 interface LiveRouteResult {
   path: Array<{ lat: number; lng: number }>;
+  originCoords: { lat: number; lng: number };
   destCoords: { lat: number; lng: number };
+  durationSec: number;
+  distMeters: number;
   durationText: string;
   distanceText: string;
 }
 
+function formatDuration(durationSec: number): string {
+  return durationSec >= 3600
+    ? `${Math.floor(durationSec / 3600)}h ${Math.round((durationSec % 3600) / 60)}m`
+    : `${Math.max(1, Math.round(durationSec / 60))} mins`;
+}
+
+function formatDistance(distMeters: number): string {
+  return distMeters >= 1000 ? `${(distMeters / 1000).toFixed(1)} km` : `${Math.round(distMeters)} m`;
+}
+
+async function geocodeAddressRest(address: string): Promise<{ lat: number; lng: number } | null> {
+  if (!address) return null;
+  try {
+    const geoUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${GOOGLE_MAPS_API_KEY}`;
+    const geoRes = await fetch(geoUrl);
+    const geoData = await geoRes.json();
+    if (geoData.status === "OK" && geoData.results?.[0]?.geometry?.location) {
+      const loc = geoData.results[0].geometry.location;
+      return { lat: loc.lat, lng: loc.lng };
+    }
+  } catch (err) {
+    console.warn("Geocoding REST note:", err);
+  }
+  return null;
+}
+
 // Multi-Tier Live Route Fetcher: Routes API v2 -> Geocoding Fallback
 async function fetchLiveTravelingRoute(
-  originLat: number,
-  originLng: number,
+  origin: { lat: number; lng: number } | string,
   destinationAddress: string
 ): Promise<LiveRouteResult | null> {
-  if (!originLat || !originLng || !destinationAddress) return null;
+  if (!origin || !destinationAddress) return null;
+  const isCoordOrigin = typeof origin !== "string";
+  if (isCoordOrigin && (!origin.lat || !origin.lng)) return null;
 
   // Tier 1: Modern Google Routes API v2
   try {
+    const originPayload = isCoordOrigin
+      ? { location: { latLng: { latitude: origin.lat, longitude: origin.lng } } }
+      : { address: origin };
+
     const res = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
       method: "POST",
       headers: {
@@ -188,7 +222,7 @@ async function fetchLiveTravelingRoute(
         "X-Goog-FieldMask": "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline",
       },
       body: JSON.stringify({
-        origin: { location: { latLng: { latitude: originLat, longitude: originLng } } },
+        origin: originPayload,
         destination: { address: destinationAddress },
         travelMode: "DRIVE",
         routingPreference: "TRAFFIC_AWARE",
@@ -209,21 +243,23 @@ async function fetchLiveTravelingRoute(
 
         const durationSec = parseInt((route.duration || "0s").replace("s", ""), 10) || 60;
         const distMeters = route.distanceMeters || 0;
-        const durationText =
-          durationSec >= 3600
-            ? `${Math.floor(durationSec / 3600)}h ${Math.round((durationSec % 3600) / 60)}m`
-            : `${Math.max(1, Math.round(durationSec / 60))} mins`;
-        const distanceText =
-          distMeters >= 1000
-            ? `${(distMeters / 1000).toFixed(1)} km`
-            : `${distMeters} m`;
-
+        const originCoords = isCoordOrigin
+          ? origin
+          : path.length > 0
+            ? path[0]
+            : { lat: 0, lng: 0 };
         const destCoords =
-          path.length > 0
-            ? path[path.length - 1]
-            : { lat: originLat, lng: originLng };
+          path.length > 0 ? path[path.length - 1] : originCoords;
 
-        return { path, destCoords, durationText, distanceText };
+        return {
+          path,
+          originCoords,
+          destCoords,
+          durationSec,
+          distMeters,
+          durationText: formatDuration(durationSec),
+          distanceText: formatDistance(distMeters),
+        };
       }
     }
   } catch (err) {
@@ -232,32 +268,30 @@ async function fetchLiveTravelingRoute(
 
   // Tier 2: Geocoding + Geodesic Navigation Fallback (Guarantees visible line for remote sites/quarries)
   try {
-    const geoUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(destinationAddress)}&key=${GOOGLE_MAPS_API_KEY}`;
-    const geoRes = await fetch(geoUrl);
-    const geoData = await geoRes.json();
-    if (geoData.status === "OK" && geoData.results?.[0]?.geometry?.location) {
-      const loc = geoData.results[0].geometry.location;
-      const destCoords = { lat: loc.lat, lng: loc.lng };
-      const dLat = ((destCoords.lat - originLat) * Math.PI) / 180;
-      const dLng = ((destCoords.lng - originLng) * Math.PI) / 180;
+    const originCoords = isCoordOrigin ? origin : await geocodeAddressRest(origin);
+    const destCoords = await geocodeAddressRest(destinationAddress);
+    if (originCoords && destCoords) {
+      const dLat = ((destCoords.lat - originCoords.lat) * Math.PI) / 180;
+      const dLng = ((destCoords.lng - originCoords.lng) * Math.PI) / 180;
       const a =
         Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos((originLat * Math.PI) / 180) *
+        Math.cos((originCoords.lat * Math.PI) / 180) *
           Math.cos((destCoords.lat * Math.PI) / 180) *
           Math.sin(dLng / 2) *
           Math.sin(dLng / 2);
       const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       const distKm = 6371 * c * 1.3;
-      const durationMins = Math.max(2, Math.round((distKm / 45) * 60));
+      const distMeters = Math.round(distKm * 1000);
+      const durationSec = Math.max(120, Math.round((distKm / 45) * 3600));
 
       return {
-        path: [
-          { lat: originLat, lng: originLng },
-          { lat: destCoords.lat, lng: destCoords.lng },
-        ],
+        path: [originCoords, destCoords],
+        originCoords,
         destCoords,
-        durationText: `${durationMins} mins`,
-        distanceText: `${distKm.toFixed(1)} km`,
+        durationSec,
+        distMeters,
+        durationText: formatDuration(durationSec),
+        distanceText: formatDistance(distMeters),
       };
     }
   } catch (geoErr) {
@@ -373,7 +407,9 @@ export default function LiveDispatch() {
   const destMarkersRef = useRef<Map<string, any>>(new Map());
   const pickupMarkersRef = useRef<Map<string, any>>(new Map());
   const polylineRef = useRef<Map<string, any>>(new Map());
+  const pickupLegPolylineRef = useRef<Map<string, any>>(new Map());
   const trailPolylineRef = useRef<Map<string, any>>(new Map());
+  const hasInitialFitRef = useRef<boolean>(false);
   const destCoordsRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
   const pickupCoordsRef = useRef<Map<string, { lat: number; lng: number }>>(new Map());
   const routeCacheRef = useRef<Map<string, { result: LiveRouteResult; timestamp: number }>>(new Map());
@@ -512,7 +548,28 @@ export default function LiveDispatch() {
       })
       .subscribe();
 
+    // Polling fallback (every 10s) so live GPS movement still updates if Realtime WebSocket drops
+    const pollInterval = setInterval(async () => {
+      try {
+        const { data: locData } = await supabase
+          .from("driver_locations")
+          .select("*")
+          .order("recorded_at", { ascending: false })
+          .limit(200);
+        if (locData) {
+          const latestLocMap: Record<string, LocationFix> = {};
+          locData.forEach((loc: LocationFix) => {
+            if (!latestLocMap[loc.driver_id]) {
+              latestLocMap[loc.driver_id] = loc;
+            }
+          });
+          setLocations((prev) => ({ ...prev, ...latestLocMap }));
+        }
+      } catch {}
+    }, 10000);
+
     return () => {
+      clearInterval(pollInterval);
       supabase.removeChannel(channel);
       supabase.removeChannel(sosBroadcast);
     };
@@ -646,118 +703,19 @@ export default function LiveDispatch() {
           marker.setLabel(driverLabel);
         }
 
-        // 2. Start-to-End Live Traveling Polyline (Ola / Uber / Swiggy Style)
-        if (job && job.delivery_address) {
-          const cacheKey = `${driver.id}_${job.id}_${pos.lat.toFixed(3)}_${pos.lng.toFixed(3)}`;
-          const cached = routeCacheRef.current.get(cacheKey);
+        // 2. Live Route Rendering: X (Live Location) -> A (Pickup) -> B (Delivery)
+        const isPrePickup = job && (job.status === "assigned" || job.status === "accepted") && !!job.pickup_address;
 
-          const applyRoute = (routeData: LiveRouteResult) => {
-            // Update Live ETA
-            setEtas((prev) => ({
-              ...prev,
-              [driver.id]: `${routeData.durationText} (${routeData.distanceText})`,
-            }));
-
-            destCoordsRef.current.set(driver.id, routeData.destCoords);
-
-            // Destination Pin "B" (Customer Delivery Site)
-            let destMarker = destMarkersRef.current.get(driver.id);
-            if (!destMarker) {
-              destMarker = new gmaps.Marker({
-                position: routeData.destCoords,
-                map: map,
-                title: `Destination: ${job.delivery_address}`,
-                icon: {
-                  url: createPinSvg("B", "#dc2626"),
-                  scaledSize: new gmaps.Size(32, 42),
-                  anchor: new gmaps.Point(16, 42),
-                },
-              });
-              destMarkersRef.current.set(driver.id, destMarker);
-            } else {
-              destMarker.setPosition(routeData.destCoords);
-              destMarker.setMap(map);
-            }
-
-            // Draw Active Traveling Road Polyline (Truck -> Customer Site)
-            let poly = polylineRef.current.get(driver.id);
-            if (poly) poly.setMap(null);
-
-            poly = new gmaps.Polyline({
-              path: routeData.path,
-              geodesic: true,
-              strokeColor: "#2563eb",
-              strokeOpacity: 0.95,
-              strokeWeight: 5,
-              map: map,
-            });
-            polylineRef.current.set(driver.id, poly);
-          };
-
-          if (cached && Date.now() - cached.timestamp < 30000) {
-            applyRoute(cached.result);
-          } else {
-            fetchLiveTravelingRoute(pos.lat, pos.lng, job.delivery_address).then((res) => {
-              if (res) {
-                routeCacheRef.current.set(cacheKey, { result: res, timestamp: Date.now() });
-                applyRoute(res);
-              }
-            });
-          }
-
-          // Start Point "A" (Quarry / Depot) & Traveled Trail
-          if (job.pickup_address) {
-            const handlePickupPin = (pCoords: { lat: number; lng: number }) => {
-              pickupCoordsRef.current.set(driver.id, pCoords);
-
-              let pickMarker = pickupMarkersRef.current.get(driver.id);
-              if (!pickMarker) {
-                pickMarker = new gmaps.Marker({
-                  position: pCoords,
-                  map: map,
-                  title: `Pickup Quarry: ${job.pickup_address}`,
-                  icon: {
-                    url: createPinSvg("A", "#f59e0b"),
-                    scaledSize: new gmaps.Size(32, 42),
-                    anchor: new gmaps.Point(16, 42),
-                  },
-                });
-                pickupMarkersRef.current.set(driver.id, pickMarker);
-              } else {
-                pickMarker.setPosition(pCoords);
-                pickMarker.setMap(map);
-              }
-
-              // Traveled Trail: subtle dashed line connecting Start Point "A" to moving Truck
-              let trailPoly = trailPolylineRef.current.get(driver.id);
-              if (trailPoly) trailPoly.setMap(null);
-
-              trailPoly = new gmaps.Polyline({
-                path: [pCoords, pos],
-                geodesic: true,
-                strokeColor: "#64748b",
-                strokeOpacity: 0.65,
-                strokeWeight: 3,
-                map: map,
-              });
-              trailPolylineRef.current.set(driver.id, trailPoly);
-            };
-
-            const existingPCoords = pickupCoordsRef.current.get(driver.id);
-            if (existingPCoords) {
-              handlePickupPin(existingPCoords);
-            } else {
-              geocodeAddressCoordinates(job.pickup_address).then((pCoords) => {
-                if (pCoords) handlePickupPin(pCoords);
-              });
-            }
-          }
-        } else {
-          // Clean up old route if job is completed or none
+        const clearDriverRoute = () => {
           const oldPoly = polylineRef.current.get(driver.id);
           if (oldPoly) {
             oldPoly.setMap(null);
             polylineRef.current.delete(driver.id);
+          }
+          const oldPickupLeg = pickupLegPolylineRef.current.get(driver.id);
+          if (oldPickupLeg) {
+            oldPickupLeg.setMap(null);
+            pickupLegPolylineRef.current.delete(driver.id);
           }
           const oldTrail = trailPolylineRef.current.get(driver.id);
           if (oldTrail) {
@@ -774,6 +732,280 @@ export default function LiveDispatch() {
             oldPick.setMap(null);
             pickupMarkersRef.current.delete(driver.id);
           }
+        };
+
+        const upsertPin = (
+          refMap: Map<string, any>,
+          coords: { lat: number; lng: number },
+          label: string,
+          color: string,
+          title: string
+        ) => {
+          let pin = refMap.get(driver.id);
+          if (!pin) {
+            pin = new gmaps.Marker({
+              position: coords,
+              map: map,
+              title,
+              icon: {
+                url: createPinSvg(label, color),
+                scaledSize: new gmaps.Size(32, 42),
+                anchor: new gmaps.Point(16, 42),
+              },
+            });
+            refMap.set(driver.id, pin);
+          } else {
+            pin.setPosition(coords);
+            pin.setTitle(title);
+            pin.setMap(map);
+          }
+        };
+
+        if (job && job.delivery_address) {
+          const applyDeliveryLeg = (routeData: LiveRouteResult, prefixEta?: string) => {
+            if (!prefixEta) {
+              setEtas((prev) => ({
+                ...prev,
+                [driver.id]: `${routeData.durationText} (${routeData.distanceText})`,
+              }));
+            }
+
+            destCoordsRef.current.set(driver.id, routeData.destCoords);
+            upsertPin(
+              destMarkersRef.current,
+              routeData.destCoords,
+              "B",
+              "#dc2626",
+              `Delivery (B): ${job.delivery_address}`
+            );
+
+            let poly = polylineRef.current.get(driver.id);
+            if (poly) poly.setMap(null);
+
+            poly = new gmaps.Polyline({
+              path: routeData.path,
+              geodesic: true,
+              strokeColor: "#2563eb",
+              strokeOpacity: 0.95,
+              strokeWeight: 5,
+              map: map,
+            });
+            polylineRef.current.set(driver.id, poly);
+          };
+
+          if (isPrePickup && job.pickup_address) {
+            // Clear traveled trail since driver hasn't started delivery leg yet
+            const oldTrail = trailPolylineRef.current.get(driver.id);
+            if (oldTrail) {
+              oldTrail.setMap(null);
+              trailPolylineRef.current.delete(driver.id);
+            }
+
+            // Leg 1: X (Driver Live Location) -> A (Pickup)
+            const xaKey = `${driver.id}_${job.id}_XA_${pos.lat.toFixed(3)}_${pos.lng.toFixed(3)}`;
+            const xaCached = routeCacheRef.current.get(xaKey);
+
+            // Leg 2: A (Pickup) -> B (Delivery)
+            const abKey = `${driver.id}_${job.id}_AB_${job.pickup_address}_${job.delivery_address}`;
+            const abCached = routeCacheRef.current.get(abKey);
+
+            const renderPrePickupRoutes = (xaRoute: LiveRouteResult | null, abRoute: LiveRouteResult | null) => {
+              if (xaRoute) {
+                pickupCoordsRef.current.set(driver.id, xaRoute.destCoords);
+                upsertPin(
+                  pickupMarkersRef.current,
+                  xaRoute.destCoords,
+                  "A",
+                  "#f59e0b",
+                  `Pickup (A): ${job.pickup_address}`
+                );
+
+                let pickPoly = pickupLegPolylineRef.current.get(driver.id);
+                if (pickPoly) pickPoly.setMap(null);
+
+                pickPoly = new gmaps.Polyline({
+                  path: xaRoute.path,
+                  geodesic: true,
+                  strokeColor: "#f59e0b",
+                  strokeOpacity: 0.95,
+                  strokeWeight: 5,
+                  map: map,
+                });
+                pickupLegPolylineRef.current.set(driver.id, pickPoly);
+              }
+
+              if (abRoute) {
+                if (!xaRoute && abRoute.originCoords.lat) {
+                  pickupCoordsRef.current.set(driver.id, abRoute.originCoords);
+                  upsertPin(
+                    pickupMarkersRef.current,
+                    abRoute.originCoords,
+                    "A",
+                    "#f59e0b",
+                    `Pickup (A): ${job.pickup_address}`
+                  );
+                }
+                applyDeliveryLeg(abRoute, xaRoute ? "combined" : undefined);
+              }
+
+              if (xaRoute && abRoute) {
+                const totalSec = xaRoute.durationSec + abRoute.durationSec;
+                const totalDist = xaRoute.distMeters + abRoute.distMeters;
+                setEtas((prev) => ({
+                  ...prev,
+                  [driver.id]: `To Pickup: ${xaRoute.durationText} • Total: ${formatDuration(totalSec)} (${formatDistance(totalDist)})`,
+                }));
+              } else if (xaRoute) {
+                setEtas((prev) => ({
+                  ...prev,
+                  [driver.id]: `To Pickup: ${xaRoute.durationText} (${xaRoute.distanceText})`,
+                }));
+              }
+            };
+
+            const xaPromise =
+              xaCached && Date.now() - xaCached.timestamp < 30000
+                ? Promise.resolve(xaCached.result)
+                : fetchLiveTravelingRoute(pos, job.pickup_address).then((res) => {
+                    if (res) routeCacheRef.current.set(xaKey, { result: res, timestamp: Date.now() });
+                    return res;
+                  });
+
+            const abPromise =
+              abCached && Date.now() - abCached.timestamp < 300000
+                ? Promise.resolve(abCached.result)
+                : fetchLiveTravelingRoute(job.pickup_address, job.delivery_address).then((res) => {
+                    if (res) routeCacheRef.current.set(abKey, { result: res, timestamp: Date.now() });
+                    return res;
+                  });
+
+            Promise.all([xaPromise, abPromise]).then(([xaRes, abRes]) => {
+              renderPrePickupRoutes(xaRes, abRes);
+            });
+          } else {
+            // In Progress / Completion Requested: X (Live Location) -> B (Delivery)
+            const oldPickupLeg = pickupLegPolylineRef.current.get(driver.id);
+            if (oldPickupLeg) {
+              oldPickupLeg.setMap(null);
+              pickupLegPolylineRef.current.delete(driver.id);
+            }
+
+            const cacheKey = `${driver.id}_${job.id}_XB_${pos.lat.toFixed(3)}_${pos.lng.toFixed(3)}`;
+            const cached = routeCacheRef.current.get(cacheKey);
+
+            if (cached && Date.now() - cached.timestamp < 30000) {
+              applyDeliveryLeg(cached.result);
+            } else {
+              fetchLiveTravelingRoute(pos, job.delivery_address).then((res) => {
+                if (res) {
+                  routeCacheRef.current.set(cacheKey, { result: res, timestamp: Date.now() });
+                  applyDeliveryLeg(res);
+                }
+              });
+            }
+
+            // Start Point "A" (Quarry / Depot) & Traveled Trail (A -> X)
+            if (job.pickup_address) {
+              const handlePickupPin = (pCoords: { lat: number; lng: number }) => {
+                pickupCoordsRef.current.set(driver.id, pCoords);
+                upsertPin(
+                  pickupMarkersRef.current,
+                  pCoords,
+                  "A",
+                  "#f59e0b",
+                  `Pickup Quarry (A): ${job.pickup_address}`
+                );
+
+                let trailPoly = trailPolylineRef.current.get(driver.id);
+                if (trailPoly) trailPoly.setMap(null);
+
+                trailPoly = new gmaps.Polyline({
+                  path: [pCoords, pos],
+                  geodesic: true,
+                  strokeColor: "#64748b",
+                  strokeOpacity: 0.65,
+                  strokeWeight: 3,
+                  map: map,
+                });
+                trailPolylineRef.current.set(driver.id, trailPoly);
+              };
+
+              const existingPCoords = pickupCoordsRef.current.get(driver.id);
+              if (existingPCoords) {
+                handlePickupPin(existingPCoords);
+              } else {
+                geocodeAddressCoordinates(job.pickup_address).then((pCoords) => {
+                  if (pCoords) handlePickupPin(pCoords);
+                });
+              }
+            }
+          }
+        } else {
+          // Clean up old route if job is completed or none
+          clearDriverRoute();
+        }
+      } else if (job && job.pickup_address && job.delivery_address) {
+        // Driver has an active job but no live GPS fix yet -> still render A -> B route
+        const abKey = `${driver.id}_${job.id}_AB_${job.pickup_address}_${job.delivery_address}`;
+        const abCached = routeCacheRef.current.get(abKey);
+
+        const renderFallbackAB = (abRoute: LiveRouteResult) => {
+          if (abRoute.originCoords.lat) {
+            pickupCoordsRef.current.set(driver.id, abRoute.originCoords);
+            let pickMarker = pickupMarkersRef.current.get(driver.id);
+            if (!pickMarker) {
+              pickMarker = new gmaps.Marker({
+                position: abRoute.originCoords,
+                map: map,
+                title: `Pickup (A): ${job.pickup_address}`,
+                icon: {
+                  url: createPinSvg("A", "#f59e0b"),
+                  scaledSize: new gmaps.Size(32, 42),
+                  anchor: new gmaps.Point(16, 42),
+                },
+              });
+              pickupMarkersRef.current.set(driver.id, pickMarker);
+            }
+          }
+
+          destCoordsRef.current.set(driver.id, abRoute.destCoords);
+          let destMarker = destMarkersRef.current.get(driver.id);
+          if (!destMarker) {
+            destMarker = new gmaps.Marker({
+              position: abRoute.destCoords,
+              map: map,
+              title: `Delivery (B): ${job.delivery_address}`,
+              icon: {
+                url: createPinSvg("B", "#dc2626"),
+                scaledSize: new gmaps.Size(32, 42),
+                anchor: new gmaps.Point(16, 42),
+              },
+            });
+            destMarkersRef.current.set(driver.id, destMarker);
+          }
+
+          let poly = polylineRef.current.get(driver.id);
+          if (poly) poly.setMap(null);
+          poly = new gmaps.Polyline({
+            path: abRoute.path,
+            geodesic: true,
+            strokeColor: "#2563eb",
+            strokeOpacity: 0.85,
+            strokeWeight: 4,
+            map: map,
+          });
+          polylineRef.current.set(driver.id, poly);
+        };
+
+        if (abCached && Date.now() - abCached.timestamp < 300000) {
+          renderFallbackAB(abCached.result);
+        } else {
+          fetchLiveTravelingRoute(job.pickup_address, job.delivery_address).then((res) => {
+            if (res) {
+              routeCacheRef.current.set(abKey, { result: res, timestamp: Date.now() });
+              renderFallbackAB(res);
+            }
+          });
         }
       }
     });
@@ -838,7 +1070,8 @@ export default function LiveDispatch() {
       }
     });
 
-    if (hasCoords && mapInstanceRef.current && !selectedDriver) {
+    if (hasCoords && mapInstanceRef.current && !selectedDriver && !hasInitialFitRef.current) {
+      hasInitialFitRef.current = true;
       map.fitBounds(bounds, { top: 60, bottom: 60, left: 60, right: 60 });
       if (map.getZoom() > 14) map.setZoom(14);
     }

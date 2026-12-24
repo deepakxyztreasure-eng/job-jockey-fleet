@@ -1,17 +1,49 @@
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../api/supabase';
 import { enqueueAction } from './offlineQueue';
 
 export const LOCATION_TASK_NAME = 'jodha-background-location-task';
+const STORAGE_DRIVER_KEY = '@jodha_tracking_driver_id';
+const STORAGE_JOB_KEY = '@jodha_tracking_job_id';
 
 let activeDriverId: string | null = null;
 let activeJobId: string | null = null;
+let lastFixSentMs = 0;
 
 // Adaptive interval threshold values
-const MOVING_SPEED_MPS = 4.16; // ~15 km/h
 const MOVING_INTERVAL_MS = 15000; // 15 seconds
-const STATIONARY_INTERVAL_MS = 90000; // 90 seconds
+const MIN_FIX_GAP_MS = 8000; // Dedupe gap between fg/bg watchers
+
+async function resolveTrackingContext(): Promise<{ driverId: string | null; jobId: string | null }> {
+  if (!activeDriverId) {
+    try {
+      activeDriverId = await AsyncStorage.getItem(STORAGE_DRIVER_KEY);
+    } catch {}
+  }
+  if (!activeJobId) {
+    try {
+      activeJobId = await AsyncStorage.getItem(STORAGE_JOB_KEY);
+    } catch {}
+  }
+  return { driverId: activeDriverId, jobId: activeJobId };
+}
+
+function buildLocationPoint(driverId: string, jobId: string | null, loc: Location.LocationObject) {
+  const speedKmh = loc.coords.speed ? Math.max(0, loc.coords.speed * 3.6) : 0;
+  return {
+    driver_id: driverId,
+    latitude: loc.coords.latitude,
+    longitude: loc.coords.longitude,
+    heading: loc.coords.heading || null,
+    speed: speedKmh,
+    accuracy: loc.coords.accuracy || null,
+    is_moving: speedKmh > 10,
+    current_job_id: jobId,
+    recorded_at: new Date(loc.timestamp).toISOString(),
+  };
+}
 
 /**
  * Configure background location task callback
@@ -21,31 +53,24 @@ TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }: any) => {
     console.error('[LocationTask] Background location error:', error);
     return;
   }
-  if (!data || !activeDriverId) return;
+  const { driverId, jobId } = await resolveTrackingContext();
+  if (!data || !driverId) return;
 
   const { locations } = data;
   if (!locations || locations.length === 0) return;
 
   const loc = locations[locations.length - 1]; // Latest fix
-  const speedKmh = loc.coords.speed ? Math.max(0, loc.coords.speed * 3.6) : 0;
-  const isMoving = speedKmh > 10;
-
-  const locationPoint = {
-    driver_id: activeDriverId,
-    latitude: loc.coords.latitude,
-    longitude: loc.coords.longitude,
-    heading: loc.coords.heading || null,
-    speed: speedKmh,
-    accuracy: loc.coords.accuracy || null,
-    is_moving: isMoving,
-    current_job_id: activeJobId,
-    recorded_at: new Date(loc.timestamp).toISOString(),
-  };
-
+  const locationPoint = buildLocationPoint(driverId, jobId, loc);
   await saveLocationFix(locationPoint);
 });
 
-async function saveLocationFix(point: any) {
+async function saveLocationFix(point: any, force = false) {
+  const now = Date.now();
+  if (!force && now - lastFixSentMs < MIN_FIX_GAP_MS) {
+    return;
+  }
+  lastFixSentMs = now;
+
   try {
     const { error: insertError } = await supabase.from('driver_locations').insert(point);
     if (insertError) {
@@ -80,6 +105,13 @@ export async function startAdaptiveTracking(driverId: string, jobId?: string | n
   activeDriverId = driverId;
   activeJobId = jobId || null;
 
+  AsyncStorage.setItem(STORAGE_DRIVER_KEY, driverId).catch(() => {});
+  if (jobId) {
+    AsyncStorage.setItem(STORAGE_JOB_KEY, jobId).catch(() => {});
+  } else {
+    AsyncStorage.removeItem(STORAGE_JOB_KEY).catch(() => {});
+  }
+
   try {
     const hasPerm = await requestLocationPermissions();
     if (!hasPerm) {
@@ -87,7 +119,16 @@ export async function startAdaptiveTracking(driverId: string, jobId?: string | n
       return false;
     }
 
-    // Try background location first if available in standalone builds
+    // Send immediate initial fix so driver live location X appears on map right away
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced })
+      .then((loc) => {
+        if (loc && activeDriverId) {
+          return saveLocationFix(buildLocationPoint(activeDriverId, activeJobId, loc), true);
+        }
+      })
+      .catch(() => {});
+
+    // Start background location if available in standalone builds
     let bgGranted = false;
     try {
       const { status: bgStatus } = await Location.requestBackgroundPermissionsAsync();
@@ -106,9 +147,9 @@ export async function startAdaptiveTracking(driverId: string, jobId?: string | n
         await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
           accuracy: Location.Accuracy.Balanced,
           timeInterval: MOVING_INTERVAL_MS,
-          distanceInterval: 25, // meters
+          distanceInterval: 10, // meters
           deferredUpdatesInterval: MOVING_INTERVAL_MS,
-          deferredUpdatesDistance: 25,
+          deferredUpdatesDistance: 10,
           showsBackgroundLocationIndicator: true,
           foregroundService: {
             notificationTitle: 'Jodha Fleet Tracking',
@@ -117,13 +158,12 @@ export async function startAdaptiveTracking(driverId: string, jobId?: string | n
           },
         });
         console.log('[LocationService] Adaptive background tracking started for driver:', driverId);
-        return true;
       } catch (bgErr) {
-        console.warn('[LocationService] Background task unavailable, using foreground watcher fallback:', bgErr);
+        console.warn('[LocationService] Background task unavailable, using foreground watcher:', bgErr);
       }
     }
 
-    // Foreground location watcher fallback (works perfectly in Expo Go)
+    // Always run foreground watcher while app is open for smooth live movement
     if (foregroundSubscription) {
       foregroundSubscription.remove();
       foregroundSubscription = null;
@@ -133,24 +173,11 @@ export async function startAdaptiveTracking(driverId: string, jobId?: string | n
       {
         accuracy: Location.Accuracy.Balanced,
         timeInterval: MOVING_INTERVAL_MS,
-        distanceInterval: 25,
+        distanceInterval: 10,
       },
       async (loc) => {
         if (!activeDriverId) return;
-        const speedKmh = loc.coords.speed ? Math.max(0, loc.coords.speed * 3.6) : 0;
-        const locationPoint = {
-          driver_id: activeDriverId,
-          latitude: loc.coords.latitude,
-          longitude: loc.coords.longitude,
-          heading: loc.coords.heading || null,
-          speed: speedKmh,
-          accuracy: loc.coords.accuracy || null,
-          is_moving: speedKmh > 10,
-          current_job_id: activeJobId,
-          recorded_at: new Date(loc.timestamp).toISOString(),
-        };
-
-        await saveLocationFix(locationPoint);
+        await saveLocationFix(buildLocationPoint(activeDriverId, activeJobId, loc));
       }
     );
 
@@ -164,11 +191,17 @@ export async function startAdaptiveTracking(driverId: string, jobId?: string | n
 
 export async function updateActiveTrackingJob(jobId: string | null): Promise<void> {
   activeJobId = jobId;
+  if (jobId) {
+    AsyncStorage.setItem(STORAGE_JOB_KEY, jobId).catch(() => {});
+  } else {
+    AsyncStorage.removeItem(STORAGE_JOB_KEY).catch(() => {});
+  }
 }
 
 export async function stopTracking(): Promise<void> {
   activeDriverId = null;
   activeJobId = null;
+  AsyncStorage.multiRemove([STORAGE_DRIVER_KEY, STORAGE_JOB_KEY]).catch(() => {});
 
   if (foregroundSubscription) {
     foregroundSubscription.remove();
